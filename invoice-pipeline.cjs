@@ -54,7 +54,7 @@ const SHEIN_ORDER_ID_RE = /\bGS[A-Z0-9]{10,}\b/;
 // SHEIN orders per LLM request (keeps each response far below the output limit).
 const ORDERS_PER_REQUEST = 15;
 // LLM requests in flight at once.
-const LLM_CONCURRENCY = 2;
+const LLM_CONCURRENCY = 3;
 const MAX_OUTPUT_TOKENS = 16384;
 const PT_TO_PX = DPI / 72; // pdftotext reports PDF points (1/72 inch)
 const KYD_PER_USD = 0.833;
@@ -113,6 +113,38 @@ const LABEL_MAP = [
   [/^total$/i, 'grand_total'],
   [/reward points/i, 'reward_points'],
 ];
+
+let activeLlmRequests = 0;
+const llmRequestQueue = [];
+
+async function acquireLlmSlot() {
+  if (activeLlmRequests < LLM_CONCURRENCY) {
+    activeLlmRequests++;
+    return;
+  }
+
+  await new Promise((resolve) => llmRequestQueue.push(resolve));
+}
+
+function releaseLlmSlot() {
+  const next = llmRequestQueue.shift();
+
+  if (next) {
+    next(); // Transfer the occupied slot to the next waiting request
+  } else {
+    activeLlmRequests--;
+  }
+}
+
+async function withLlmSlot(fn) {
+  await acquireLlmSlot();
+
+  try {
+    return await fn();
+  } finally {
+    releaseLlmSlot();
+  }
+}
 
 function resolveCommand(command, knownPaths) {
   if (process.platform !== 'win32') return command;
@@ -605,6 +637,60 @@ function groupSheinOrders(pages) {
 }
 
 // =====================================================================
+// Generic (e.g. Amazon) documents: page-based grouping
+//
+// Long non-SHEIN PDFs are cut into small groups of pages so no single request has
+// to produce a huge JSON answer. A page that looks like the start of an order is
+// preferred as a cut point; a hard page cap guarantees a cut even if the pattern
+// never matches. Each group keeps its per-page texts so a group that still gets
+// truncated can be halved page by page.
+// =====================================================================
+
+const ORDER_START_RE = /Order\s*#\s*\d{3}-\d{7}-\d{7}|Order\s+placed|Order\s+Summary/i;
+const GENERIC_GROUPS_PER_REQUEST = 2; // groups per LLM request
+const MIN_PAGES_PER_GROUP = 3;        // start a new group at an order boundary once this big
+const MAX_PAGES_PER_GROUP = 6;        // hard cap, even without a boundary
+
+function groupGenericOrders(pages) {
+  const groups = [];
+  let cur = null;
+  const push = () => {
+    if (!cur) return;
+    cur.text = cur.pageTexts.join('\n\n');
+    groups.push(cur);
+    cur = null;
+  };
+  for (const page of pages) {
+    const pageText = `=== PAGE ${page.pageNumber} ===\n${wordsToText(page.words)}`;
+    const startsOrder = ORDER_START_RE.test(pageText);
+    if (cur && cur.pageNumbers.length >= MAX_PAGES_PER_GROUP) push();
+    else if (cur && startsOrder && cur.pageNumbers.length >= MIN_PAGES_PER_GROUP) push();
+    if (!cur) cur = { pageNumbers: [], pageTexts: [], text: '' };
+    cur.pageNumbers.push(page.pageNumber);
+    cur.pageTexts.push(pageText);
+  }
+  push();
+  return groups;
+}
+
+// An order cut across groups comes back as several partial orders with the same
+// order number; this puts them back together.
+function mergeSplitOrders(orders) {
+  const byNumber = new Map();
+  const out = [];
+  for (const order of orders) {
+    const key = order.order_number ? String(order.order_number).trim() : null;
+    if (!key) { out.push(order); continue; }
+    const prev = byNumber.get(key);
+    if (!prev) { byNumber.set(key, order); out.push(order); continue; }
+    prev.items = [...(prev.items || []), ...(order.items || [])];
+    ['vendor', 'order_date', 'currency', 'subtotal', 'shipping', 'discount', 'tax', 'grand_total']
+      .forEach((f) => { if (prev[f] == null && order[f] != null) prev[f] = order[f]; });
+  }
+  return out;
+}
+
+// =====================================================================
 // Order summary box
 // =====================================================================
 
@@ -796,7 +882,8 @@ function convertOrderToUsd(order) {
     ...order,
     ...convertFields(order, ['subtotal', 'shipping', 'discount', 'tax', 'grand_total']),
     currency: 'USD',
-    items: Array.isArray(order.items)
+    // Amazon prints item prices in USD even when the order summary is in KYD, so don't convert them again.
+    items: Array.isArray(order.items) && !order.__items_in_usd
       ? order.items.map((item) => ({
         ...item,
         ...convertFields(item, ['unit_price', 'line_total', 'item_discount', 'item_tax', 'item_total_with_tax']),
@@ -1105,7 +1192,7 @@ function lineConf(words) {
 // LLM extraction (batched, with retries and automatic splitting on truncation)
 // =====================================================================
 
-const BASE_PROMPT = `Extract invoice/order details from the supplied text. The document may contain multiple orders, and they may come from DIFFERENT vendors/stores (for example several order emails merged into one PDF). Return one object per order and put that order's own vendor/store name on it ("vendor"); never stop after the first vendor, and never attach one vendor's items or totals to another vendor's order. When the price printed beside an item's quantity (e.g. "QTY: 6 $11.88") makes the item prices add up to the printed subtotal, it is the line total: set line_total to it and unit_price to null. Every number in the JSON must be a plain literal, never an arithmetic expression. Do not guess missing values: use null. Include every purchased item. For each item return description, short_name, variant, quantity, unit_price, line_total, and source_text. description is the full product title as printed. short_name is the product type in 2-4 words (e.g. "Tie-Up Jumpsuit", "Wireless Earbuds", "Phone Case"): no brand, no gender or season words ("Women's", "Summer"), no marketing filler. variant is the size/color/model/capacity as printed (e.g. "Hot Pink / L", "128GB Black"), or null. source_text is the first 120 characters of the title as printed. unit_price is the price of one unit BEFORE any per-item discount or promo (unless the instructions below say otherwise): for "Item Price $4.99" with "Promo -$2.00" use unit_price 4.99, not the reduced 2.99. item_discount is the discount or promo applied to that item line, as a positive number (2.00 in that example), or null when the item has none. line_total only when explicitly printed as a line total, and it must be BEFORE tax. unit_price must also be BEFORE tax. Some invoices print tax on each item row (for example columns Unit Price / Qty / Subtotal / Tax / Total): in that case item_tax is that row's tax as a positive number and item_total_with_tax is the row's final amount that includes tax. Invoices that only show a price next to the item have no per-row tax: use the price as unit_price or line_total as described above and leave item_tax and item_total_with_tax null. Never put a tax-inclusive amount in unit_price or line_total . Also return order_number, order_date, currency, subtotal, shipping, discount (positive number), tax (if tax is only printed per item, return their sum), and grand_total. Leave subtotal and discount null when they are not printed; do not calculate them. warnings: at most 3 short plain strings (under 150 characters each) and only for real problems; never use double quote characters inside a warning, and keep them on one line. Return ONLY valid JSON with this shape:
+const BASE_PROMPT = `Extract invoice/order details from the supplied text. The document may contain multiple orders, and they may come from DIFFERENT vendors/stores (for example several order emails merged into one PDF). Return one object per order and put that order's own vendor/store name on it ("vendor"); never stop after the first vendor, and never attach one vendor's items or totals to another vendor's order. For Amazon orders (recognizable by an order number like 114-6623395-7389062, the "Amazon.com, Inc." footer, or an Amazon sender in the email header), vendor is always "Amazon". The name shown after "Sold by" or "Supplied by" is a third-party seller, never the vendor, so never use it as the vendor. When the price printed beside an item's quantity (e.g. "QTY: 6 $11.88") makes the item prices add up to the printed subtotal, it is the line total: set line_total to it and unit_price to null. Every number in the JSON must be a plain literal, never an arithmetic expression. Do not guess missing values: use null. If an item has no price printed next to it, leave unit_price and line_total null; never copy the order subtotal or total into an item. Include every purchased item. For each item return description, short_name, variant, quantity, unit_price, line_total, and source_text. description is the full product title as printed, at most 120 characters. short_name is the product type in 2-4 words (e.g. "Tie-Up Jumpsuit", "Wireless Earbuds", "Phone Case"): no brand, no gender or season words ("Women's", "Summer"), no marketing filler. variant is the size/color/model/capacity as printed (e.g. "Hot Pink / L", "128GB Black"), or null. source_text is the first 60 characters of the title as printed. unit_price is the price of one unit BEFORE any per-item discount or promo (unless the instructions below say otherwise): for "Item Price $4.99" with "Promo -$2.00" use unit_price 4.99, not the reduced 2.99. item_discount is the discount or promo applied to that item line, as a positive number (2.00 in that example), or null when the item has none. line_total only when explicitly printed as a line total, and it must be BEFORE tax. unit_price must also be BEFORE tax. Some invoices print tax on each item row (for example columns Unit Price / Qty / Subtotal / Tax / Total): in that case item_tax is that row's tax as a positive number and item_total_with_tax is the row's final amount that includes tax. Invoices that only show a price next to the item have no per-row tax: use the price as unit_price or line_total as described above and leave item_tax and item_total_with_tax null. Never put a tax-inclusive amount in unit_price or line_total . Also return order_number, order_date, currency, subtotal, shipping, discount (positive number), tax (if tax is only printed per item, return their sum), and grand_total. If the summary has a "Free Shipping" or shipping discount line that offsets Shipping & Handling, it is not a discount: return shipping as the net amount (0 when fully offset) and leave discount null unless there is a separate item discount or coupon. Leave subtotal and discount null when they are not printed; do not calculate them. warnings: at most 3 short plain strings (under 150 characters each) and only for real problems; never use double quote characters inside a warning, and keep them on one line. Return ONLY valid JSON with this shape:
 {"orders":[{"vendor":string|null,"order_number":string|null,"order_date":string|null,"currency":string|null,"items":[{"description":string,"short_name":string,"variant":string|null,"quantity":number|null,"unit_price":number|null,"item_discount":number|null,"line_total":number|null,"item_tax":number|null,"item_total_with_tax":number|null,"source_text":string}],"subtotal":number|null,"shipping":number|null,"discount":number|null,"tax":number|null,"grand_total":number|null}],"warnings":string[]}`;
 
 const SHEIN_PROMPT_NOTES = `
@@ -1116,26 +1203,28 @@ This is a SHEIN "Order Details" printout. Each "=== ORDER ===" block below is ex
 - Text may come from OCR: in order numbers, letters O/Q and digit 0 are easily confused, so keep the order number exactly as printed.
 - Under the table: Retail Price, Subtotal, Shipping Fee, On-Time Delivery Guarantee, Discount (coupon, shown as a negative), Sales Tax, Total. Map Total to grand_total, Sales Tax to tax, Shipping Fee to shipping ("FREE" means 0). Return the discount as a positive number.
 - currency is USD unless stated otherwise.
-- Keep source_text to the product title as printed, max 120 characters.`;
+- Keep source_text to the product title as printed, max 60 characters.`;
 
 async function callAnthropic(prompt, { apiKey, model, signal }) {
   const maxAttempts = 5;
   for (let attempt = 1; ; attempt += 1) {
-    const response = await fetch('https://api.anthropic.com/v1/messages', {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'x-api-key': apiKey,
-        'anthropic-version': '2023-06-01',
-      },
-      body: JSON.stringify({
-        model,
-        max_tokens: MAX_OUTPUT_TOKENS,
-        thinking: { type: 'disabled' },
-        messages: [{ role: 'user', content: prompt }],
-      }),
-      signal,
-    });
+    const response = await withLlmSlot(() =>
+      fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-api-key': apiKey,
+          'anthropic-version': '2023-06-01',
+        },
+        body: JSON.stringify({
+          model,
+          max_tokens: MAX_OUTPUT_TOKENS,
+          thinking: { type: 'disabled' },
+          messages: [{ role: 'user', content: prompt }],
+        }),
+        signal,
+      })
+    );
 
     if (response.ok) return response.json();
 
@@ -1179,8 +1268,9 @@ function parseModelJson(raw) {
   throw lastError;
 }
 
-// groups: [{ pageNumbers, text }]. Returns { orders, warnings }.
-// If the answer is cut off (max_tokens) the batch is split in half and retried.
+// groups: [{ pageNumbers, text, pageTexts? }]. Returns { orders, warnings }.
+// If the answer is cut off (max_tokens) the batch is split in half and retried;
+// a single multi-page group is split page by page.
 async function extractBatchAdaptive(groups, llmOptions) {
   const body = llmOptions.shein
     ? groups.map((g, i) => `=== ORDER ${i + 1} (pages ${g.pageNumbers.join(', ')}) ===\n${g.text}`).join('\n\n')
@@ -1225,6 +1315,18 @@ async function extractBatchAdaptive(groups, llmOptions) {
       return { orders: [...a.orders, ...b.orders], warnings: [...a.warnings, ...b.warnings] };
     }
     if (result.stop_reason === 'max_tokens') {
+      // A single group that is still too big: split it page by page.
+      const g = groups[0];
+      if (groups.length === 1 && g.pageTexts && g.pageTexts.length > 1) {
+        const mid = Math.ceil(g.pageTexts.length / 2);
+        const halves = [[0, mid], [mid, g.pageTexts.length]].map(([s, e]) => ({
+          pageNumbers: g.pageNumbers.slice(s, e),
+          pageTexts: g.pageTexts.slice(s, e),
+          text: g.pageTexts.slice(s, e).join('\n\n'),
+        }));
+        const [a, b] = await Promise.all(halves.map((h) => extractBatchAdaptive([h], llmOptions)));
+        return { orders: [...a.orders, ...b.orders], warnings: [...a.warnings, ...b.warnings] };
+      }
       throw new Error('Anthropic response was truncated (max_tokens) even for a single batch.');
     }
     throw new Error(`Anthropic returned invalid JSON: ${raw.slice(0, 1000)}`);
@@ -1238,6 +1340,7 @@ async function extractBatchAdaptive(groups, llmOptions) {
     vendor: llmOptions.amazon && (!order.order_number || AMAZON_ORDER_RE.test(String(order.order_number).trim()))
       ? AMAZON_VENDOR
       : (order.vendor || data.vendor || (llmOptions.shein ? 'SHEIN' : llmOptions.vendorHint) || null),
+    __items_in_usd: !!llmOptions.amazon, // Amazon prints item prices in USD even when the summary is in KYD
     __pages: llmOptions.shein && data.orders.length === groups.length
       ? groups[i].pageNumbers.join(',')
       : (llmOptions.pagesLabel || null),
@@ -1286,8 +1389,8 @@ async function processPdf(pdfPath, outputRoot, options = {}) {
     const merged = segments.length > 1; // several vendors' documents in one PDF
 
     // Build the units of work, one per vendor segment. SHEIN segment: one group per
-    // order, trimmed to the useful lines, sent in batches. Anything else: all of the
-    // segment's pages in a single request. A single-vendor PDF is one segment.
+    // order, trimmed to the useful lines, sent in batches. Anything else: small
+    // page-based groups, sent a couple at a time. A single-vendor PDF is one segment.
     const batches = [];
     for (const seg of segments) {
       if (seg.shein) {
@@ -1301,16 +1404,20 @@ async function processPdf(pdfPath, outputRoot, options = {}) {
         );
       } else {
         const pageNumbers = seg.pages.map((p) => p.pageNumber);
-        const text = seg.pages.map((page) =>
-          `=== PAGE ${page.pageNumber} ===\n${wordsToText(page.words)}`
-        ).join('\n\n');
-        batches.push({
-          shein: false,
-          vendorHint: seg.vendorHint,
-          pagesLabel: merged ? pageNumbers.join(',') : null,
-          amazon: isAmazonDocument(text, seg.vendorHint),
-          groups: [{ pageNumbers, text }],
-        });
+        const amazon = isAmazonDocument(
+          seg.pages.map((p) => wordsToText(p.words)).join('\n'),
+          seg.vendorHint
+        );
+        const groups = groupGenericOrders(seg.pages);
+        for (let i = 0; i < groups.length; i += GENERIC_GROUPS_PER_REQUEST) {
+          batches.push({
+            shein: false,
+            vendorHint: seg.vendorHint,
+            pagesLabel: merged ? pageNumbers.join(',') : null,
+            amazon,
+            groups: groups.slice(i, i + GENERIC_GROUPS_PER_REQUEST),
+          });
+        }
       }
     }
     if (merged) {
@@ -1343,7 +1450,8 @@ async function processPdf(pdfPath, outputRoot, options = {}) {
         allOrders.push({ vendor: b.vendorHint || null, items: [], __pages: b.pagesLabel });
       }
     });
-    const data = { orders: allOrders.map(convertOrderToUsd) };
+    // Orders that were cut across groups come back in pieces: put them back together first.
+    const data = { orders: mergeSplitOrders(allOrders).map(convertOrderToUsd) };
     const orderRows = [];
     const itemRows = [];
 
@@ -1385,17 +1493,24 @@ async function processPdf(pdfPath, outputRoot, options = {}) {
         }
       }
 
+      // A "discount" equal to the shipping charge is a free-shipping credit, not an item discount.
+      let shippingAmt = order.shipping;
+      if (isNum(discount) && isNum(shippingAmt) && shippingAmt > 0 && Math.abs(Math.abs(discount) - shippingAmt) <= 0.02) {
+        shippingAmt = 0;
+        discount = null;
+      }
+
       const fields = {
         subtotal,
-        shipping: order.shipping,
+        shipping: shippingAmt,
         discount,
         tax: order.tax,
         grand_total: order.grand_total,
         currency: order.currency,
       };
       const netTotals = computeNetTotal(fields);
-      // Item prices add up to the grand total recomputed with the discount capped (20%),
-      // falling back to the printed grand total when it can't be computed.
+      // Item prices add up to the net total (subtotal - capped discount + shipping, no tax),
+      // falling back to the raw item amounts when it can't be computed.
       const allocatedItemPrices = allocateGrandTotalAcrossItems(items, netTotals.net_total_for_duty ?? null);
       const reviewFlags = [];
       if (!isNum(subtotal)) reviewFlags.push('summary_not_parsed');
@@ -1403,6 +1518,9 @@ async function processPdf(pdfPath, outputRoot, options = {}) {
       if (!items.length) reviewFlags.push('no_items_found');
       if (items.some((item) => item.unit_price == null && item.line_total == null)) {
         reviewFlags.push('items_missing_price');
+      }
+      if (items.some((item) => item.__from_subtotal)) {
+        reviewFlags.push('items_priced_from_subtotal');
       }
 
       const itemsSum = round2(itemAmounts.reduce((sum, amount) => sum + (amount ?? 0), 0));
@@ -1436,7 +1554,7 @@ async function processPdf(pdfPath, outputRoot, options = {}) {
           item_price: price,
           item_quantity: item.quantity ?? null,
           item_unit_price: item.unit_price ?? null,
-          item_line_total: item.line_total ?? null,
+          item_line_total: item.__from_subtotal ? null : (item.line_total ?? null),
           item_source_text: hasRealText(item.source_text) ? item.source_text : (item.description || ''),
           item_incomplete: price === null,
         });
