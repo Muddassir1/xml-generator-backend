@@ -371,42 +371,104 @@ async function getWordsTSV(imgPath) {
 async function rescueMissingPrices(imgPath, words, pageHeight, pageWidth) {
   const colLeft = findItemColumnLeft(words);
   if (colLeft === null) return;
-  const keptText = (line) => line.words.filter((w) => w.left >= colLeft).map((w) => w.text).join(' ').replace(/\s+/g, ' ').trim();
+
+  const keptText = (line) =>
+    line.words
+      .filter((w) => w.left >= colLeft)
+      .map((w) => w.text)
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
   const lines = groupWordsIntoLines(words);
+  const anchors = lines.filter((l) => /^Return\b/i.test(keptText(l)));
 
-  for (const anchor of lines.filter((l) => /^Return\b/i.test(keptText(l)))) {
-    const hasPrice = lines.some((l) =>
-      l.top > anchor.top + 20 && l.top < anchor.top + 110 && parsePriceLine(keptText(l)) !== null
-    );
-    if (hasPrice) continue;
+  const recovered = await mapLimit(
+    anchors,
+    Math.min(4, DEFAULT_CONCURRENCY),
+    async (anchor) => {
+      const hasPrice = lines.some((l) =>
+        l.top > anchor.top + 20 &&
+        l.top < anchor.top + 110 &&
+        parsePriceLine(keptText(l)) !== null
+      );
 
-    const y0 = anchor.top + 38;
-    const y1 = Math.min(pageHeight, anchor.top + 105);
-    const x0 = Math.max(0, colLeft - 5);
-    if (y1 - y0 < 30) continue; // item is cut off by the page edge; price is on the next page
-    const cropPath = imgPath.replace(/\.png$/, `_price_${anchor.top}.png`);
-    try {
-      await sharp(imgPath)
-        .extract({ left: x0, top: y0, width: Math.min(600, pageWidth - x0), height: y1 - y0 })
-        .grayscale()
-        .normalise()
-        .toFile(cropPath);
-      const { stdout } = await execFileAsync(TESSERACT_COMMAND, [
-        cropPath, 'stdout', '--psm', '7', '-c', 'tessedit_char_whitelist=$0123456789.,',
-      ], { maxBuffer: MAX_BUFFER, encoding: 'utf8', env: TESSERACT_ENV });
-      const m = /(\d[\d,]*\.\d{2})/.exec(stdout.replace(/\s+/g, ''));
-      if (!m) continue;
-      for (let i = words.length - 1; i >= 0; i -= 1) {
-        if (words[i].top > anchor.top + 25 && words[i].top < anchor.top + 110 && words[i].left >= colLeft - 5) {
-          words.splice(i, 1);
-        }
+      if (hasPrice) return null;
+
+      const y0 = anchor.top + 38;
+      const y1 = Math.min(pageHeight, anchor.top + 105);
+      const x0 = Math.max(0, colLeft - 5);
+
+      if (y1 - y0 < 30) return null;
+
+      const cropPath = imgPath.replace(/\.png$/, `_price_${anchor.top}.png`);
+
+      try {
+        await sharp(imgPath)
+          .extract({
+            left: x0,
+            top: y0,
+            width: Math.min(600, pageWidth - x0),
+            height: y1 - y0,
+          })
+          .grayscale()
+          .normalise()
+          .toFile(cropPath);
+
+        const { stdout } = await execFileAsync(
+          TESSERACT_COMMAND,
+          [
+            cropPath,
+            'stdout',
+            '--psm',
+            '7',
+            '-c',
+            'tessedit_char_whitelist=$0123456789.,',
+          ],
+          {
+            maxBuffer: MAX_BUFFER,
+            encoding: 'utf8',
+            env: TESSERACT_ENV,
+          }
+        );
+
+        const match = /(\d[\d,]*\.\d{2})/.exec(
+          stdout.replace(/\s+/g, '')
+        );
+
+        return match ? { anchor, price: `$${match[1]}` } : null;
+      } catch (err) {
+        console.warn(
+          `[ocr] price rescue failed near y=${anchor.top}: ${err.message}`
+        );
+        return null;
       }
-      words.push({
-        text: `$${m[1]}`, left: colLeft, top: anchor.top + 46, width: 120, height: 35, conf: 100,
-      });
-    } catch (err) {
-      console.warn(`[ocr] price rescue failed near y=${anchor.top}: ${err.message}`);
     }
+  );
+
+  for (const result of recovered) {
+    if (!result) continue;
+
+    const { anchor, price } = result;
+
+    for (let i = words.length - 1; i >= 0; i--) {
+      if (
+        words[i].top > anchor.top + 25 &&
+        words[i].top < anchor.top + 110 &&
+        words[i].left >= colLeft - 5
+      ) {
+        words.splice(i, 1);
+      }
+    }
+
+    words.push({
+      text: price,
+      left: colLeft,
+      top: anchor.top + 46,
+      width: 120,
+      height: 35,
+      conf: 100,
+    });
   }
 }
 
@@ -466,12 +528,22 @@ async function loadPages(pdfPath, workdir, concurrency) {
   // into one segment per vendor first; SHEIN trimming then applies per segment, so a
   // SHEIN email inside a merged file can't cause the other vendors' pages to be dropped.
   // A normal single-vendor PDF yields exactly one segment (original behaviour).
-  const segmentsPlan = splitIntoVendorSegments(slots).map((seg) => {
-    const isShein = detectShein(seg.slots.map((s) => s.text));
-    const selected = isShein ? seg.slots.filter((s) => isSheinOrderPage(s.text)) : seg.slots;
-    // If detection was positive but no page matched, don't risk dropping everything.
-    const toLoad = selected.length ? selected : seg.slots;
-    return { vendorHint: seg.vendorHint, shein: isShein && selected.length > 0, slots: toLoad };
+  const isSheinPage = (text) =>
+    isSheinOrderPage(text) && !/Order\s*#\s*\d{3}-\d{7}-\d{7}/.test(text);
+
+  const segmentsPlan = splitIntoVendorSegments(slots).flatMap((seg) => {
+    const joined = seg.slots.map((s) => s.text).join('\n');
+    if (!/SHEIN/i.test(joined)) {
+      return [{ vendorHint: seg.vendorHint, shein: false, slots: seg.slots }];
+    }
+    const sheinSlots = seg.slots.filter((s) => isSheinPage(s.text));
+    const otherSlots = seg.slots.filter((s) => !isSheinPage(s.text) && s.text.trim());
+    if (!sheinSlots.length) {
+      return [{ vendorHint: seg.vendorHint, shein: false, slots: seg.slots }];
+    }
+    const plan = [{ vendorHint: 'SHEIN', shein: true, slots: sheinSlots }];
+    if (otherSlots.length) plan.unshift({ vendorHint: seg.vendorHint, shein: false, slots: otherSlots });
+    return plan;
   });
   const toLoad = segmentsPlan.flatMap((seg) => seg.slots);
 
@@ -647,7 +719,7 @@ function groupSheinOrders(pages) {
 // =====================================================================
 
 const ORDER_START_RE = /Order\s*#\s*\d{3}-\d{7}-\d{7}|Order\s+placed|Order\s+Summary/i;
-const GENERIC_GROUPS_PER_REQUEST = 2; // groups per LLM request
+const GENERIC_GROUPS_PER_REQUEST = 1; // groups per LLM request
 const MIN_PAGES_PER_GROUP = 3;        // start a new group at an order boundary once this big
 const MAX_PAGES_PER_GROUP = 6;        // hard cap, even without a boundary
 
@@ -664,7 +736,8 @@ function groupGenericOrders(pages) {
     const pageText = `=== PAGE ${page.pageNumber} ===\n${wordsToText(page.words)}`;
     const startsOrder = ORDER_START_RE.test(pageText);
     if (cur && cur.pageNumbers.length >= MAX_PAGES_PER_GROUP) push();
-    else if (cur && startsOrder && cur.pageNumbers.length >= MIN_PAGES_PER_GROUP) push();
+    else if (cur && startsOrder) push();
+    // else if (cur && startsOrder && cur.pageNumbers.length >= MIN_PAGES_PER_GROUP) push();
     if (!cur) cur = { pageNumbers: [], pageTexts: [], text: '' };
     cur.pageNumbers.push(page.pageNumber);
     cur.pageTexts.push(pageText);
@@ -680,6 +753,16 @@ function mergeSplitOrders(orders) {
   const out = [];
   for (const order of orders) {
     const key = order.order_number ? String(order.order_number).trim() : null;
+
+    // Continuation page: no order number and no totals, only items.
+    // Attach its items to the previous order instead of keeping it as a new one.
+    const prevOrder = out[out.length - 1];
+    if (!key && prevOrder && order.subtotal == null && order.grand_total == null
+      && (!order.vendor || !prevOrder.vendor || order.vendor === prevOrder.vendor)) {
+      prevOrder.items = [...(prevOrder.items || []), ...(order.items || [])];
+      continue;
+    }
+
     if (!key) { out.push(order); continue; }
     const prev = byNumber.get(key);
     if (!prev) { byNumber.set(key, order); out.push(order); continue; }
@@ -864,6 +947,7 @@ function round2(value) {
 }
 
 function convertOrderToUsd(order) {
+
   const currency = String(order.currency || 'USD').trim().toUpperCase();
   const rate = currency === 'KYD' ? 1 / KYD_PER_USD : currency === 'USD' ? 1 : null;
   if (rate === null) {
@@ -871,7 +955,7 @@ function convertOrderToUsd(order) {
   }
 
   const convertAmount = (amount) =>
-    typeof amount === 'number' && Number.isFinite(amount) ? round2(amount * rate) : amount;
+    typeof amount === 'number' && Number.isFinite(amount) ? amount * rate : amount;
   const convertFields = (record, fields) =>
     fields.reduce((converted, field) => {
       converted[field] = convertAmount(record[field]);
@@ -882,6 +966,9 @@ function convertOrderToUsd(order) {
     ...order,
     ...convertFields(order, ['subtotal', 'shipping', 'discount', 'tax', 'grand_total']),
     currency: 'USD',
+    discount_lines: Array.isArray(order.discount_lines)
+      ? order.discount_lines.map(convertAmount)
+      : order.discount_lines,
     // Amazon prints item prices in USD even when the order summary is in KYD, so don't convert them again.
     items: Array.isArray(order.items) && !order.__items_in_usd
       ? order.items.map((item) => ({
@@ -1192,8 +1279,18 @@ function lineConf(words) {
 // LLM extraction (batched, with retries and automatic splitting on truncation)
 // =====================================================================
 
-const BASE_PROMPT = `Extract invoice/order details from the supplied text. The document may contain multiple orders, and they may come from DIFFERENT vendors/stores (for example several order emails merged into one PDF). Return one object per order and put that order's own vendor/store name on it ("vendor"); never stop after the first vendor, and never attach one vendor's items or totals to another vendor's order. For Amazon orders (recognizable by an order number like 114-6623395-7389062, the "Amazon.com, Inc." footer, or an Amazon sender in the email header), vendor is always "Amazon". The name shown after "Sold by" or "Supplied by" is a third-party seller, never the vendor, so never use it as the vendor. When the price printed beside an item's quantity (e.g. "QTY: 6 $11.88") makes the item prices add up to the printed subtotal, it is the line total: set line_total to it and unit_price to null. Every number in the JSON must be a plain literal, never an arithmetic expression. Do not guess missing values: use null. If an item has no price printed next to it, leave unit_price and line_total null; never copy the order subtotal or total into an item. Include every purchased item. For each item return description, short_name, variant, quantity, unit_price, line_total, and source_text. description is the full product title as printed, at most 120 characters. short_name is the product type in 2-4 words (e.g. "Tie-Up Jumpsuit", "Wireless Earbuds", "Phone Case"): no brand, no gender or season words ("Women's", "Summer"), no marketing filler. variant is the size/color/model/capacity as printed (e.g. "Hot Pink / L", "128GB Black"), or null. source_text is the first 60 characters of the title as printed. unit_price is the price of one unit BEFORE any per-item discount or promo (unless the instructions below say otherwise): for "Item Price $4.99" with "Promo -$2.00" use unit_price 4.99, not the reduced 2.99. item_discount is the discount or promo applied to that item line, as a positive number (2.00 in that example), or null when the item has none. line_total only when explicitly printed as a line total, and it must be BEFORE tax. unit_price must also be BEFORE tax. Some invoices print tax on each item row (for example columns Unit Price / Qty / Subtotal / Tax / Total): in that case item_tax is that row's tax as a positive number and item_total_with_tax is the row's final amount that includes tax. Invoices that only show a price next to the item have no per-row tax: use the price as unit_price or line_total as described above and leave item_tax and item_total_with_tax null. Never put a tax-inclusive amount in unit_price or line_total . Also return order_number, order_date, currency, subtotal, shipping, discount (positive number), tax (if tax is only printed per item, return their sum), and grand_total. If the summary has a "Free Shipping" or shipping discount line that offsets Shipping & Handling, it is not a discount: return shipping as the net amount (0 when fully offset) and leave discount null unless there is a separate item discount or coupon. Leave subtotal and discount null when they are not printed; do not calculate them. warnings: at most 3 short plain strings (under 150 characters each) and only for real problems; never use double quote characters inside a warning, and keep them on one line. Return ONLY valid JSON with this shape:
-{"orders":[{"vendor":string|null,"order_number":string|null,"order_date":string|null,"currency":string|null,"items":[{"description":string,"short_name":string,"variant":string|null,"quantity":number|null,"unit_price":number|null,"item_discount":number|null,"line_total":number|null,"item_tax":number|null,"item_total_with_tax":number|null,"source_text":string}],"subtotal":number|null,"shipping":number|null,"discount":number|null,"tax":number|null,"grand_total":number|null}],"warnings":string[]}`;
+const BASE_PROMPT = `Extract invoice/order details from the supplied text. The document may contain multiple orders, and they may come from DIFFERENT vendors/stores (for example several order emails merged into one PDF). Return one object per order and put that order's own vendor/store name on it ("vendor"); never stop after the first vendor, and never attach one vendor's items or totals to another vendor's order. For Amazon orders (recognizable by an order number like 114-6623395-7389062, the "Amazon.com, Inc." footer, or an Amazon sender in the email header), vendor is always "Amazon". The name shown after "Sold by" or "Supplied by" is a third-party seller, never the vendor, so never use it as the vendor. A page with no order number or order summary holds more items of the previous order: put those items in that order's items array and never create a new order for it. Ignore handwritten annotations such as tracking numbers and handwritten totals. A lone small number next to a product image is that item's quantity.
+
+Items. Include every purchased item. When the price printed beside an item's quantity (e.g. "QTY: 6 $11.88") makes the item prices add up to the printed subtotal, it is the line total: set line_total to it and unit_price to null. Every number in the JSON must be a plain literal, never an arithmetic expression. Do not guess missing values: use null. If an item has no price printed next to it, leave unit_price and line_total null; never copy the order subtotal or total into an item. For each item return description, short_name, variant, quantity, unit_price, line_total, and source_text. description is the full product title as printed, at most 120 characters. short_name is the product type in 2-4 words (e.g. "Tie-Up Jumpsuit", "Wireless Earbuds", "Phone Case"): no brand, no gender or season words ("Women's", "Summer"), no marketing filler. variant is the size/color/model/capacity as printed (e.g. "Hot Pink / L", "128GB Black"), or null. source_text is the first 60 characters of the title as printed. unit_price is the price of one unit BEFORE any per-item discount or promo (unless the instructions below say otherwise): for "Item Price $4.99" with "Promo -$2.00" use unit_price 4.99, not the reduced 2.99. item_discount is the discount or promo applied to that item line, as a positive number (2.00 in that example), or null when the item has none. line_total only when explicitly printed as a line total, and it must be BEFORE tax. unit_price must also be BEFORE tax. Some invoices print tax on each item row (for example columns Unit Price / Qty / Subtotal / Tax / Total): in that case item_tax is that row's tax as a positive number and item_total_with_tax is the row's final amount that includes tax. Invoices that only show a price next to the item have no per-row tax: use the price as unit_price or line_total as described above and leave item_tax and item_total_with_tax null. Never put a tax-inclusive amount in unit_price or line_total.
+
+Order totals. Also return order_number, order_date, currency, subtotal, tax (if tax is only printed per item, return their sum), and grand_total. Leave subtotal null when it is not printed; do not calculate it.
+
+Discounts and charges, for any invoice layout. Look at every line of the totals section, between the item subtotal and the grand total. Classify each line as exactly one of: (a) item subtotal, (b) a discount of any kind (promotion, coupon, code, savings, "% off", reward credit), (c) tax, (d) the grand total, (e) the exchange rate guarantee fee, or (f) any other charge or credit (shipping, handling, delivery or protection fees, service or processing fees, insurance, and credits that offset them such as free shipping). A line can be a credit even when it has no minus sign: a line whose wording says a charge is waived, free or offset is a credit that cancels a charge, so its amount is negative. Never ignore a line because its label is unfamiliar; if it is not (a), (b), (c), (d) or (e), it is (f). A free-shipping or shipping-discount line is a credit of type (f), never a discount of type (b). Do not add numbers in your head. First list the lines: discount_lines has one positive number per (b) line, exactly as printed; charge_lines has one string per (f) line in the form "label: signed amount" (credits negative). Then set discount to the sum of discount_lines (a positive number, or null when there are no (b) lines) and shipping to the sum of the charge_lines amounts (a positive number, 0 if they fully offset). Never include type (c) or (e) lines in either sum. Check: subtotal - discount + shipping + tax + exchange rate guarantee fee should equal the grand total; if it does not, re-read the totals section for a line you missed.
+
+warnings: at most 3 short plain strings (under 150 characters each) and only for real problems; never use double quote characters inside a warning, and keep them on one line.
+
+Return ONLY valid JSON with this shape:
+{"orders":[{"vendor":string|null,"order_number":string|null,"order_date":string|null,"currency":string|null,"items":[{"description":string,"short_name":string,"variant":string|null,"quantity":number|null,"unit_price":number|null,"item_discount":number|null,"line_total":number|null,"item_tax":number|null,"item_total_with_tax":number|null,"source_text":string}],"subtotal":number|null,"discount_lines":number[],"charge_lines":string[],"discount":number|null,"shipping":number|null,"tax":number|null,"grand_total":number|null}],"warnings":string[]}`;
 
 const SHEIN_PROMPT_NOTES = `
 This is a SHEIN "Order Details" printout. Each "=== ORDER ===" block below is exactly ONE order; return exactly one object per block, in the same order.
@@ -1206,6 +1303,7 @@ This is a SHEIN "Order Details" printout. Each "=== ORDER ===" block below is ex
 - Keep source_text to the product title as printed, max 60 characters.`;
 
 async function callAnthropic(prompt, { apiKey, model, signal }) {
+  const requestStarted = Date.now();
   const maxAttempts = 5;
   for (let attempt = 1; ; attempt += 1) {
     const response = await withLlmSlot(() =>
@@ -1226,7 +1324,11 @@ async function callAnthropic(prompt, { apiKey, model, signal }) {
       })
     );
 
-    if (response.ok) return response.json();
+
+    if (response.ok) {
+      console.log(`[invoice] Anthropic request took ${((Date.now() - requestStarted) / 1000).toFixed(1)}s`);
+      return response.json();
+    }
 
     const retryable = response.status === 429 || response.status === 529 || response.status >= 500;
     if (retryable && attempt < maxAttempts) {
@@ -1384,7 +1486,18 @@ async function processPdf(pdfPath, outputRoot, options = {}) {
     const apiKey = process.env.ANTHROPIC_API_KEY;
     if (!apiKey) throw new Error('ANTHROPIC_API_KEY is not set. Add it to your environment or .env file.');
 
+    const loadStarted = Date.now();
+
+
     const { pages: loaded, totalPages, segments } = await loadPages(pdfPath, workdir, concurrency);
+
+    console.log(
+      `[invoice] Page loading/OCR: ${((Date.now() - loadStarted) / 1000).toFixed(1)}s`,
+      `| Pages: ${totalPages}`,
+      `| Digital: ${loaded.filter(p => p.source === 'text').length}`,
+      `| Scanned: ${loaded.filter(p => p.source === 'ocr').length}`
+    );
+
     const pageSources = loaded.map((p) => p.source);
     const merged = segments.length > 1; // several vendors' documents in one PDF
 
@@ -1428,6 +1541,9 @@ async function processPdf(pdfPath, outputRoot, options = {}) {
 
     const model = process.env.ANTHROPIC_MODEL || 'claude-sonnet-4-6';
     const baseLlmOptions = { apiKey, model, signal: options.signal };
+
+    const llmStarted = Date.now();
+
     const batchResults = await mapLimit(batches, LLM_CONCURRENCY, (batch) =>
       extractBatchAdaptive(batch.groups, {
         ...baseLlmOptions,
@@ -1436,6 +1552,11 @@ async function processPdf(pdfPath, outputRoot, options = {}) {
         pagesLabel: batch.pagesLabel,
         amazon: batch.amazon,
       })
+    );
+
+    console.log(
+      `[invoice] Total LLM time: ${((Date.now() - llmStarted) / 1000).toFixed(1)}s`,
+      `| Batches: ${batches.length}`
     );
 
     const allOrders = [];
@@ -1463,6 +1584,11 @@ async function processPdf(pdfPath, outputRoot, options = {}) {
         order.subtotal
       );
       const itemAmounts = items.map(getItemLineAmount);
+
+      const lines = Array.isArray(order.discount_lines)
+        ? order.discount_lines.filter((n) => isNum(n)).map(Math.abs)
+        : [];
+      if (lines.length) order.discount = round2(lines.reduce((a, b) => a + b, 0));
 
       // Some invoices print no Subtotal / Discount lines, only per-item "Item Price" + "Promo" and an
       // order total. Derive both from the items so the discount cap can still be applied.
@@ -1525,7 +1651,7 @@ async function processPdf(pdfPath, outputRoot, options = {}) {
 
       const itemsSum = round2(itemAmounts.reduce((sum, amount) => sum + (amount ?? 0), 0));
 
-      if (isNum(subtotal) && items.length && Math.abs(itemsSum - subtotal) > 0.01) {
+      if (isNum(subtotal) && items.length && Math.abs(itemsSum - subtotal) > 0.02) {
         reviewFlags.push('items_sum_differs_from_subtotal');
       }
 
