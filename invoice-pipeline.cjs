@@ -886,6 +886,48 @@ function getOrderNumber(text) {
   return match ? match[1] : null;
 }
 
+// Totals the model's signed adjustment lines. If all of them don't reconcile with the grand total,
+// the subtotal already includes some of them (e.g. a credit printed above "Item subtotal"), so the
+// largest subset that does reconcile is used.
+function reconcileAdjustments(order, subtotal) {
+  if (!Array.isArray(order.adjustments)) return null; // old-shape answer: keep legacy fields
+  const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
+  const lines = order.adjustments
+    .filter((a) => a && isNum(a.amount) && a.amount !== 0)
+    .map((a) => ({ amount: a.amount, kind: a.kind === 'discount' ? 'discount' : 'other' }));
+  const flags = [];
+  let used = lines;
+
+  if (isNum(subtotal) && isNum(order.grand_total) && lines.length <= 12) {
+    const tax = isNum(order.tax) ? Math.abs(order.tax) : 0;
+    const fx = isNum(order.fx_fee) ? Math.abs(order.fx_fee) : 0;
+    const target = order.grand_total - subtotal - tax - fx;
+    let best = null;
+    for (let mask = 0; mask < (1 << lines.length); mask += 1) {
+      let sum = 0;
+      let count = 0;
+      for (let i = 0; i < lines.length; i += 1) {
+        if (mask & (1 << i)) { sum += lines[i].amount; count += 1; }
+      }
+      if (Math.abs(sum - target) <= 0.03 && (!best || count > best.count)) best = { mask, count };
+    }
+    if (best) {
+      used = lines.filter((_, i) => best.mask & (1 << i));
+      if (used.length < lines.length) flags.push('adjustment_already_in_subtotal');
+    } else {
+      flags.push('totals_do_not_reconcile'); // keep every line, but make a human look
+    }
+  }
+
+  const discountAll = lines.filter((l) => l.kind === 'discount').reduce((s, l) => s + Math.abs(l.amount), 0);
+  const shipping = used.filter((l) => l.kind === 'other').reduce((s, l) => s + l.amount, 0);
+  return {
+    discount: discountAll > 0 ? round2(discountAll) : null,
+    shipping: round2(shipping),
+    flags,
+  };
+}
+
 function computeNetTotal(fields, discountCapPct = 0.20) {
   const subtotal = fields.subtotal;
   // Without a usable subtotal there is no base to cap against.
@@ -968,11 +1010,11 @@ function convertOrderToUsd(order) {
 
   return {
     ...order,
-    ...convertFields(order, ['subtotal', 'shipping', 'discount', 'tax', 'grand_total']),
+    ...convertFields(order, ['subtotal', 'shipping', 'discount', 'tax', 'grand_total', 'fx_fee']),
     currency: 'USD',
-    discount_lines: Array.isArray(order.discount_lines)
-      ? order.discount_lines.map(convertAmount)
-      : order.discount_lines,
+    adjustments: Array.isArray(order.adjustments)
+      ? order.adjustments.map((a) => ({ ...a, amount: convertAmount(a.amount) }))
+      : order.adjustments,
     // Amazon prints item prices in USD even when the order summary is in KYD, so don't convert them again.
     items: Array.isArray(order.items) && !order.__items_in_usd
       ? order.items.map((item) => ({
@@ -1287,14 +1329,14 @@ const BASE_PROMPT = `Extract invoice/order details from the supplied text. The d
 
 Items. Include every purchased item. When the price printed beside an item's quantity (e.g. "QTY: 6 $11.88") makes the item prices add up to the printed subtotal, it is the line total: set line_total to it and unit_price to null. Every number in the JSON must be a plain literal, never an arithmetic expression. Do not guess missing values: use null. If an item has no price printed next to it, leave unit_price and line_total null; never copy the order subtotal or total into an item. For each item return description, short_name, variant, quantity, unit_price, line_total, and source_text. description is the full product title as printed, at most 120 characters. short_name is the product type in 2-4 words (e.g. "Tie-Up Jumpsuit", "Wireless Earbuds", "Phone Case"): no brand, no gender or season words ("Women's", "Summer"), no marketing filler. variant is the size/color/model/capacity as printed (e.g. "Hot Pink / L", "128GB Black"), or null. source_text is the first 60 characters of the title as printed. unit_price is the price of one unit BEFORE any per-item discount or promo (unless the instructions below say otherwise): for "Item Price $4.99" with "Promo -$2.00" use unit_price 4.99, not the reduced 2.99. item_discount is the discount or promo applied to that item line, as a positive number (2.00 in that example), or null when the item has none. line_total only when explicitly printed as a line total, and it must be BEFORE tax. unit_price must also be BEFORE tax. Some invoices print tax on each item row (for example columns Unit Price / Qty / Subtotal / Tax / Total): in that case item_tax is that row's tax as a positive number and item_total_with_tax is the row's final amount that includes tax. Invoices that only show a price next to the item have no per-row tax: use the price as unit_price or line_total as described above and leave item_tax and item_total_with_tax null. Never put a tax-inclusive amount in unit_price or line_total.
 
-Order totals. Also return order_number, order_date, currency, subtotal, tax (if tax is only printed per item, return their sum), and grand_total. Leave subtotal null when it is not printed; do not calculate it.
+Order totals. Also return order_number, order_date, currency, subtotal, fx_fee, tax (if tax is only printed per item, return their sum), and grand_total. Leave subtotal null when it is not printed; do not calculate it.
 
-Discounts and charges, for any invoice layout. Look at every line of the totals section, between the item subtotal and the grand total. Classify each line as exactly one of: (a) item subtotal, (b) a discount of any kind (promotion, coupon, code, savings, "% off", reward credit), (c) tax, (d) the grand total, (e) the exchange rate guarantee fee, or (f) any other charge or credit (shipping, handling, delivery or protection fees, service or processing fees, insurance, and credits that offset them such as free shipping). A line can be a credit even when it has no minus sign: a line whose wording says a charge is waived, free or offset is a credit that cancels a charge, so its amount is negative. Never ignore a line because its label is unfamiliar; if it is not (a), (b), (c), (d) or (e), it is (f). A free-shipping or shipping-discount line is a credit of type (f), never a discount of type (b). Do not add numbers in your head. First list the lines: discount_lines has one positive number per (b) line, exactly as printed; charge_lines has one string per (f) line in the form "label: signed amount" (credits negative). Then set discount to the sum of discount_lines (a positive number, or null when there are no (b) lines) and shipping to the sum of the charge_lines amounts (a positive number, 0 if they fully offset). Never include type (c) or (e) lines in either sum. Check: subtotal - discount + shipping + tax + exchange rate guarantee fee should equal the grand total; if it does not, re-read the totals section for a line you missed.
+Adjustments, for any invoice layout. List in "adjustments" every line that changes the amount payable, other than the item subtotal, tax, the exchange rate guarantee fee and the grand total. Include such lines wherever they are printed: in the totals section, or inside an item block (e.g. "Purchase $35 or more get free ship -$0.60" printed above an item subtotal). Each entry is {"label": string, "amount": number, "kind": "discount"|"other"}. amount is signed exactly as it affects what the customer pays: charges are positive (shipping, handling, delivery, service, insurance and other fees), credits are negative (discounts, coupons, promotions, free-shipping or fee-waiver credits, reward credits). A line whose wording says a charge is waived, free or offset is a negative credit even when printed without a minus sign. kind is "discount" for promotions, coupons, codes, savings, "% off" and reward credits, and "other" for everything else, including shipping and free-shipping credits. Never skip a line because its label is unfamiliar. Do not do arithmetic: list the lines as printed and the code will total them. Also return fx_fee, the exchange rate guarantee fee as a positive number, or null.
 
 warnings: at most 3 short plain strings (under 150 characters each) and only for real problems; never use double quote characters inside a warning, and keep them on one line.
 
 Return ONLY valid JSON with this shape:
-{"orders":[{"vendor":string|null,"order_number":string|null,"order_date":string|null,"currency":string|null,"items":[{"description":string,"short_name":string,"variant":string|null,"quantity":number|null,"unit_price":number|null,"item_discount":number|null,"line_total":number|null,"item_tax":number|null,"item_total_with_tax":number|null,"source_text":string}],"subtotal":number|null,"discount_lines":number[],"charge_lines":string[],"discount":number|null,"shipping":number|null,"tax":number|null,"grand_total":number|null}],"warnings":string[]}`;
+{"orders":[{"vendor":string|null,"order_number":string|null,"order_date":string|null,"currency":string|null,"items":[{"description":string,"short_name":string,"variant":string|null,"quantity":number|null,"unit_price":number|null,"item_discount":number|null,"line_total":number|null,"item_tax":number|null,"item_total_with_tax":number|null,"source_text":string}],"subtotal":number|null,"adjustments":[{"label":string,"amount":number,"kind":"discount"|"other"}],"fx_fee":number|null,"tax":number|null,"grand_total":number|null}],"warnings":string[]}`;
 
 const SHEIN_PROMPT_NOTES = `
 This is a SHEIN "Order Details" printout. Each "=== ORDER ===" block below is exactly ONE order; return exactly one object per block, in the same order.
@@ -1302,7 +1344,7 @@ This is a SHEIN "Order Details" printout. Each "=== ORDER ===" block below is ex
 - Items are in the table with columns Products / Quantity / SKU / Amount / Status. The product title can wrap over several lines and ends with the variant (e.g. "Hot Pink / L"). Put the whole title in description, the product type in short_name, and the trailing variant in variant.
 - The Amount column shows two prices for the item: the price charged and the struck-through original retail price. The text order of the two can be swapped (especially in OCR text), so the LOWER one is the charged price; use it as unit_price and never use the retail price.
 - Text may come from OCR: in order numbers, letters O/Q and digit 0 are easily confused, so keep the order number exactly as printed.
-- Under the table: Retail Price, Subtotal, Shipping Fee, On-Time Delivery Guarantee, Discount (coupon, shown as a negative), Sales Tax, Total. Map Total to grand_total, Sales Tax to tax, Shipping Fee to shipping ("FREE" means 0). Return the discount as a positive number.
+- Under the table: Retail Price, Subtotal, Shipping Fee, On-Time Delivery Guarantee, Discount (coupon, shown as a negative), Sales Tax, Total. Map Total to grand_total and Sales Tax to tax. Put Shipping Fee ("FREE" means 0, so omit it), On-Time Delivery Guarantee and Discount in adjustments: fees as positive amounts, the Discount as a negative amount with kind "discount".
 - currency is USD unless stated otherwise.
 - Keep source_text to the product title as printed, max 60 characters.`;
 
@@ -1586,10 +1628,7 @@ async function processPdf(pdfPath, outputRoot, options = {}) {
       );
       const itemAmounts = items.map(getItemLineAmount);
 
-      const lines = Array.isArray(order.discount_lines)
-        ? order.discount_lines.filter((n) => isNum(n)).map(Math.abs)
-        : [];
-      if (lines.length) order.discount = round2(lines.reduce((a, b) => a + b, 0));
+
 
       // Some invoices print no Subtotal / Discount lines, only per-item "Item Price" + "Promo" and an
       // order total. Derive both from the items so the discount cap can still be applied.
@@ -1612,6 +1651,14 @@ async function processPdf(pdfPath, outputRoot, options = {}) {
           }
         }
       }
+      let shippingAmt = order.shipping;
+      const adj = reconcileAdjustments(order, subtotal);
+      const adjFlags = adj ? adj.flags : [];
+      if (adj) {
+        shippingAmt = adj.shipping;
+        if (adj.discount !== null) discount = adj.discount;
+      }
+
       if (isNum(subtotal) && !isNum(discount)) {
         const itemDiscounts = round2(items.reduce((sum, item) => sum + (isNum(item.item_discount) ? Math.abs(item.item_discount) : 0), 0));
         if (itemDiscounts > 0) {
@@ -1620,8 +1667,7 @@ async function processPdf(pdfPath, outputRoot, options = {}) {
         }
       }
 
-      // A "discount" equal to the shipping charge is a free-shipping credit, not an item discount.
-      let shippingAmt = order.shipping;
+
       if (isNum(discount) && isNum(shippingAmt) && shippingAmt > 0 && Math.abs(Math.abs(discount) - shippingAmt) <= 0.02) {
         shippingAmt = 0;
         discount = null;
@@ -1632,6 +1678,7 @@ async function processPdf(pdfPath, outputRoot, options = {}) {
         shipping: shippingAmt,
         discount,
         tax: order.tax,
+        fx_guarantee_fee: order.fx_fee,
         grand_total: order.grand_total,
         currency: order.currency,
       };
@@ -1649,6 +1696,7 @@ async function processPdf(pdfPath, outputRoot, options = {}) {
       if (items.some((item) => item.__from_subtotal)) {
         reviewFlags.push('items_priced_from_subtotal');
       }
+      reviewFlags.push(...adjFlags);
 
       const itemsSum = round2(itemAmounts.reduce((sum, amount) => sum + (amount ?? 0), 0));
 
