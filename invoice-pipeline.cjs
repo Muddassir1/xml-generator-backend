@@ -57,7 +57,8 @@ const ORDERS_PER_REQUEST = 15;
 const LLM_CONCURRENCY = 3;
 const MAX_OUTPUT_TOKENS = 16384;
 const PT_TO_PX = DPI / 72; // pdftotext reports PDF points (1/72 inch)
-const KYD_PER_USD = 0.833;
+const KYD_PER_USD = 0.8329167;
+const DISCOUNT_CAP_PCT = 0.20;
 
 const PDF_TO_IMAGE_COMMAND = resolveCommand('pdftoppm', [
   'C:\\Program Files\\poppler-26.09.0\\Library\\bin\\pdftoppm.exe',
@@ -725,6 +726,16 @@ const MAX_PAGES_PER_GROUP = 6;        // hard cap, even without a boundary
 
 const isAmazonPage = (t) => /Amazon\.com|Order\s*#\s*\d{3}-\d{7}-\d{7}/i.test(t);
 
+const CONTINUATION_START_RE = /^(Item\s+total|Item\s+subtotal|Sales\s+tax|Standard\s+shipping|Receipt\s+total|Taxes\s*&\s*fees)\b/i;
+function isContinuationPage(page) {
+  const lines = groupWordsIntoLines(page.words).map((l) => l.text.trim()).filter(Boolean);
+  // Ignore browser print headers like "10/5/26, 3:42 PM" and page counters like "2/3".
+  const content = lines.filter((t) => !/^\d{1,2}\/\d{1,2}(\/\d{2,4})?,?(\s+\d{1,2}:\d{2}.*)?$/.test(t));
+  const fullText = content.join('\n');
+  if (/\bQty\b|Unit\s+price|Order\s*#|Invoice\s+(date|number)|Order\s+placed/i.test(fullText)) return false;
+  return content.length > 0 && CONTINUATION_START_RE.test(content[0]);
+}
+
 function groupGenericOrders(pages) {
   const groups = [];
   let cur = null;
@@ -737,10 +748,14 @@ function groupGenericOrders(pages) {
   for (const page of pages) {
     const pageText = `=== PAGE ${page.pageNumber} ===\n${wordsToText(page.words)}`;
     const startsOrder = ORDER_START_RE.test(pageText);
+    const continuation = isContinuationPage(page);
+
     const pageIsAmazon = isAmazonPage(pageText);
-    if (cur && cur.pageNumbers.length >= MAX_PAGES_PER_GROUP) push();
-    else if (cur && startsOrder) push();
-    else if (cur && cur.isAmazon !== pageIsAmazon) push();
+    if (cur && !continuation) {
+      if (cur.pageNumbers.length >= MAX_PAGES_PER_GROUP) push();
+      else if (startsOrder) push();
+      else if (cur.isAmazon !== pageIsAmazon) push();
+    }
     // else if (cur && startsOrder && cur.pageNumbers.length >= MIN_PAGES_PER_GROUP) push();
     if (!cur) cur = { pageNumbers: [], pageTexts: [], text: '', isAmazon: pageIsAmazon };
     cur.pageNumbers.push(page.pageNumber);
@@ -757,10 +772,19 @@ function mergeSplitOrders(orders) {
   const out = [];
   for (const order of orders) {
     const key = order.order_number ? String(order.order_number).trim() : null;
+    const prevOrder = out[out.length - 1];
+
+    // Fragment: no order number and no items (e.g. the "Item total $21.40" tail of a split page).
+    // It isn't a real order, so don't keep it. Only borrow totals the previous order is missing.
+    if (!key && prevOrder && !(order.items || []).length) {
+      ['subtotal', 'tax', 'grand_total'].forEach((f) => {
+        if (prevOrder[f] == null && order[f] != null) prevOrder[f] = order[f];
+      });
+      continue;
+    }
 
     // Continuation page: no order number and no totals, only items.
     // Attach its items to the previous order instead of keeping it as a new one.
-    const prevOrder = out[out.length - 1];
     if (!key && prevOrder && order.subtotal == null && order.grand_total == null
       && (!order.vendor || !prevOrder.vendor || order.vendor === prevOrder.vendor)) {
       prevOrder.items = [...(prevOrder.items || []), ...(order.items || [])];
@@ -928,7 +952,7 @@ function reconcileAdjustments(order, subtotal) {
   };
 }
 
-function computeNetTotal(fields, discountCapPct = 0.20) {
+function computeNetTotal(fields, discountCapPct = DISCOUNT_CAP_PCT) {
   const subtotal = fields.subtotal;
   // Without a usable subtotal there is no base to cap against.
   if (typeof subtotal !== 'number' || !Number.isFinite(subtotal)) return {};
@@ -1327,7 +1351,8 @@ function lineConf(words) {
 
 const BASE_PROMPT = `Extract invoice/order details from the supplied text. The document may contain multiple orders, and they may come from DIFFERENT vendors/stores (for example several order emails merged into one PDF). Return one object per order and put that order's own vendor/store name on it ("vendor"); never stop after the first vendor, and never attach one vendor's items or totals to another vendor's order. For Amazon orders (recognizable by an order number like 114-6623395-7389062, the "Amazon.com, Inc." footer, or an Amazon sender in the email header), vendor is always "Amazon". The name shown after "Sold by" or "Supplied by" is a third-party seller, never the vendor, so never use it as the vendor. A page with no order number or order summary holds more items of the previous order: put those items in that order's items array and never create a new order for it. Ignore handwritten annotations such as tracking numbers and handwritten totals. A lone small number next to a product image is that item's quantity.
 
-Items. Include every purchased item. When the price printed beside an item's quantity (e.g. "QTY: 6 $11.88") makes the item prices add up to the printed subtotal, it is the line total: set line_total to it and unit_price to null. Every number in the JSON must be a plain literal, never an arithmetic expression. Do not guess missing values: use null. If an item has no price printed next to it, leave unit_price and line_total null; never copy the order subtotal or total into an item. For each item return description, short_name, variant, quantity, unit_price, line_total, and source_text. description is the full product title as printed, at most 120 characters. short_name is the product type in 2-4 words (e.g. "Tie-Up Jumpsuit", "Wireless Earbuds", "Phone Case"): no brand, no gender or season words ("Women's", "Summer"), no marketing filler. variant is the size/color/model/capacity as printed (e.g. "Hot Pink / L", "128GB Black"), or null. source_text is the first 60 characters of the title as printed. unit_price is the price of one unit BEFORE any per-item discount or promo (unless the instructions below say otherwise): for "Item Price $4.99" with "Promo -$2.00" use unit_price 4.99, not the reduced 2.99. item_discount is the discount or promo applied to that item line, as a positive number (2.00 in that example), or null when the item has none. line_total only when explicitly printed as a line total, and it must be BEFORE tax. unit_price must also be BEFORE tax. Some invoices print tax on each item row (for example columns Unit Price / Qty / Subtotal / Tax / Total): in that case item_tax is that row's tax as a positive number and item_total_with_tax is the row's final amount that includes tax. Invoices that only show a price next to the item have no per-row tax: use the price as unit_price or line_total as described above and leave item_tax and item_total_with_tax null. Never put a tax-inclusive amount in unit_price or line_total.
+Items. Include every purchased item. When the price printed beside an item's quantity (e.g. "QTY: 6 $11.88") makes the item prices add up to the printed subtotal, it is the line total: set line_total to it and unit_price to null. Every number in the JSON must be a plain literal, never an arithmetic expression. Do not guess missing values: use null. If an item has no price printed next to it, leave unit_price and line_total null; never copy the order subtotal or total into an item. For each item return description, short_name, variant, quantity, unit_price, line_total, and source_text. description is the full product title as printed, at most 120 characters. short_name is the product type in 2-4 words (e.g. "Tie-Up Jumpsuit", "Wireless Earbuds", "Phone Case"): no brand, no gender or season words ("Women's", "Summer"), no marketing filler. variant is the size/color/model/capacity as printed (e.g. "Hot Pink / L", "128GB Black"), or null. source_text is the first 60 characters of the title as printed. unit_price is the price of one unit BEFORE any per-item discount or promo (unless the instructions below say otherwise): for "Item Price $4.99" with "Promo -$2.00" use unit_price 4.99, not the reduced 2.99. item_discount is the discount or promo applied to that item line, as a positive number (2.00 in that example), or null when the item has none. Some store pages (e.g. Crate & Barrel, Macy's) show a marked-down price with the original price beside it, such as "Sale $379.95" or "Clearance $34.97" followed by "reg. $499.95", "was $499.95" or "orig. $499.95". In that case set unit_price to the ORIGINAL price (499.95) and item_discount to the difference (120.00 per unit, multiplied by quantity if quantity is more than 1). Never use the sale price as unit_price when an original price is printed. Only do this when both prices are printed for the same item; otherwise use the single printed price. line_total only when explicitly printed as a line total, and it must be BEFORE tax. unit_price must also be BEFORE tax. Some invoices print tax on each item row (for example columns Unit Price / Qty / Subtotal / Tax / Total): in that case item_tax is that row's tax as a positive number and item_total_with_tax is the row's final amount that includes tax. Invoices that only show a price next to the item have no per-row tax: use the price as unit_price or line_total as described above and leave item_tax and item_total_with_tax null. Never put a tax-inclusive amount in unit_price or line_total. A page can begin in the middle of an item block: if it starts with totals lines such as "Item total", "Sales tax" or "Standard shipping" and has no product title, those lines belong to the last item on the previous page. Never create an item or an order from them. Where a row shows "Sales tax" and "Item total", set that item's item_tax and item_total_with_tax from them.
+
 
 Order totals. Also return order_number, order_date, currency, subtotal, fx_fee, tax (if tax is only printed per item, return their sum), and grand_total. Leave subtotal null when it is not printed; do not calculate it.
 
