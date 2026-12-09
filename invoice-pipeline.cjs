@@ -982,12 +982,24 @@ function computeNetTotal(fields, discountCapPct = DISCOUNT_CAP_PCT) {
   }
 
   const actualDiscountPct = baseSubtotal ? discount / baseSubtotal : 0;
-  const cappedPct = Math.min(actualDiscountPct, discountCapPct);
-  const netTotal = (baseSubtotal - baseSubtotal * cappedPct) + shipping;
 
-  // Discount above the cap is not honoured, so it is added back to the invoice's grand
-  // total. Everything else in the grand total (tax, fees, shipping) stays as printed.
-  const allowedDiscount = baseSubtotal * cappedPct;
+  // Per-item mode: the caller already capped each item at its own 20%.
+  // Order-level mode (default): cap the whole order's discount at 20% of the subtotal.
+  const perItemAllowed = typeof fields.per_item_allowed_discount === 'number' && Number.isFinite(fields.per_item_allowed_discount)
+    ? fields.per_item_allowed_discount
+    : null;
+  let allowedDiscount;
+  let cappedPct;
+  if (perItemAllowed !== null) {
+    allowedDiscount = Math.min(perItemAllowed, discount);
+    cappedPct = baseSubtotal ? allowedDiscount / baseSubtotal : 0;
+  } else {
+    cappedPct = Math.min(actualDiscountPct, discountCapPct);
+    allowedDiscount = baseSubtotal * cappedPct;
+  }
+  const netTotal = (baseSubtotal - allowedDiscount) + shipping;
+
+  // Discount above the cap is not honoured, so it is added back to the grand total.
   const excessDiscount = discount - allowedDiscount;
   const grandTotalCapped = grandTotal !== null ? grandTotal + excessDiscount : null;
 
@@ -1510,7 +1522,7 @@ async function extractBatchAdaptive(groups, llmOptions) {
   // Vendor: the model's value wins; fall back to a top-level "vendor" (old shape), then the email-header hint.
   const orders = data.orders.map((order, i) => ({
     ...order,
-    vendor: llmOptions.amazon && (!order.order_number || AMAZON_ORDER_RE.test(String(order.order_number).trim()))
+    vendor: llmOptions.amazon && AMAZON_ORDER_RE.test(String(order.order_number || '').trim())
       ? AMAZON_VENDOR
       : (order.vendor || data.vendor || (llmOptions.shein ? 'SHEIN' : llmOptions.vendorHint) || null),
     __items_in_usd: !!llmOptions.amazon, // Amazon prints item prices in USD even when the summary is in KYD
@@ -1684,19 +1696,26 @@ async function processPdf(pdfPath, outputRoot, options = {}) {
         if (adj.discount !== null) discount = adj.discount;
       }
 
+      let perItemAllowed = null; // stays null when the discount is an order-level one
       if (isNum(subtotal) && !isNum(discount)) {
         const itemDiscounts = round2(items.reduce((sum, item) => sum + (isNum(item.item_discount) ? Math.abs(item.item_discount) : 0), 0));
         if (itemDiscounts > 0) {
           discount = itemDiscounts;
           totalsDerived = true;
+          // Cap each item's discount at 20% of that item's own pre-discount amount.
+          perItemAllowed = round2(items.reduce((sum, item, i) => {
+            const amount = itemAmounts[i];
+            const itemDisc = isNum(item.item_discount) ? Math.abs(item.item_discount) : 0;
+            return sum + (isNum(amount) ? Math.min(itemDisc, DISCOUNT_CAP_PCT * amount) : 0);
+          }, 0));
         }
       }
 
 
-      if (isNum(discount) && isNum(shippingAmt) && shippingAmt > 0 && Math.abs(Math.abs(discount) - shippingAmt) <= 0.02) {
+      /* if (isNum(discount) && isNum(shippingAmt) && shippingAmt > 0 && Math.abs(Math.abs(discount) - shippingAmt) <= 0.02) {
         shippingAmt = 0;
         discount = null;
-      }
+      } */
 
       const fields = {
         subtotal,
@@ -1706,6 +1725,7 @@ async function processPdf(pdfPath, outputRoot, options = {}) {
         fx_guarantee_fee: order.fx_fee,
         grand_total: order.grand_total,
         currency: order.currency,
+        per_item_allowed_discount: perItemAllowed,
       };
       const netTotals = computeNetTotal(fields);
       // Item prices add up to the net total (subtotal - capped discount + shipping, no tax),
