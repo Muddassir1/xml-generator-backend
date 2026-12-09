@@ -723,6 +723,8 @@ const GENERIC_GROUPS_PER_REQUEST = 1; // groups per LLM request
 const MIN_PAGES_PER_GROUP = 3;        // start a new group at an order boundary once this big
 const MAX_PAGES_PER_GROUP = 6;        // hard cap, even without a boundary
 
+const isAmazonPage = (t) => /Amazon\.com|Order\s*#\s*\d{3}-\d{7}-\d{7}/i.test(t);
+
 function groupGenericOrders(pages) {
   const groups = [];
   let cur = null;
@@ -735,10 +737,12 @@ function groupGenericOrders(pages) {
   for (const page of pages) {
     const pageText = `=== PAGE ${page.pageNumber} ===\n${wordsToText(page.words)}`;
     const startsOrder = ORDER_START_RE.test(pageText);
+    const pageIsAmazon = isAmazonPage(pageText);
     if (cur && cur.pageNumbers.length >= MAX_PAGES_PER_GROUP) push();
     else if (cur && startsOrder) push();
+    else if (cur && cur.isAmazon !== pageIsAmazon) push();
     // else if (cur && startsOrder && cur.pageNumbers.length >= MIN_PAGES_PER_GROUP) push();
-    if (!cur) cur = { pageNumbers: [], pageTexts: [], text: '' };
+    if (!cur) cur = { pageNumbers: [], pageTexts: [], text: '', isAmazon: pageIsAmazon };
     cur.pageNumbers.push(page.pageNumber);
     cur.pageTexts.push(pageText);
   }
@@ -1517,18 +1521,15 @@ async function processPdf(pdfPath, outputRoot, options = {}) {
         );
       } else {
         const pageNumbers = seg.pages.map((p) => p.pageNumber);
-        const amazon = isAmazonDocument(
-          seg.pages.map((p) => wordsToText(p.words)).join('\n'),
-          seg.vendorHint
-        );
         const groups = groupGenericOrders(seg.pages);
         for (let i = 0; i < groups.length; i += GENERIC_GROUPS_PER_REQUEST) {
+          const batchGroups = groups.slice(i, i + GENERIC_GROUPS_PER_REQUEST);
           batches.push({
             shein: false,
             vendorHint: seg.vendorHint,
             pagesLabel: merged ? pageNumbers.join(',') : null,
-            amazon,
-            groups: groups.slice(i, i + GENERIC_GROUPS_PER_REQUEST),
+            amazon: isAmazonDocument(batchGroups.map((g) => g.text).join('\n'), seg.vendorHint),
+            groups: batchGroups,
           });
         }
       }
