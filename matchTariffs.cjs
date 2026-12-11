@@ -125,8 +125,47 @@ function getTariffs() {
   return _tariffPromise;
 }
 
+const _termsCache = new Map(); // normalized text -> string[]
+
+async function prefetchSearchTerms(texts, batchSize = 20) {
+  const chunks = [];
+  for (let i = 0; i < texts.length; i += batchSize) chunks.push(texts.slice(i, i + batchSize));
+  await Promise.all(chunks.map(async (chunk) => {
+    const list = chunk.map((t, i) => `${i + 1}. ${t}`).join("\n");
+    const prompt = `Invoice line items need to be matched against a customs tariff list, whose descriptions use formal trade terminology (e.g. "garbage disposal" appears as "food grinder").
+
+For each item, list 6-10 short keywords or technical synonyms (1-3 words each) likely to appear in the formal tariff description for its material, function or category.
+
+Items:
+${list}
+
+Respond ONLY with a JSON object mapping item number to an array of strings, no markdown:
+{"1": ["term", ...], "2": [...]}`;
+    try {
+      const response = await getClient().messages.create({
+        model: process.env.TARIFF_TERMS_MODEL || CLAUDE_MODEL,
+        max_tokens: 4096,
+        messages: [{ role: "user", content: prompt }],
+      });
+      const block = response.content.find((b) => b.type === "text");
+      const obj = extractJson(block ? block.text : "{}");
+      chunk.forEach((t, i) => {
+        const terms = obj[String(i + 1)];
+        if (Array.isArray(terms)) {
+          _termsCache.set(normalizeText(t), terms.filter((x) => typeof x === "string").map((x) => x.toLowerCase()));
+        }
+      });
+    } catch (e) {
+      console.warn("[tariff-match] batched search terms failed, falling back per item:", e.message);
+    }
+  }));
+}
+
 // ---------- STAGE 1: CLAUDE GENERATES SEARCH KEYWORDS ----------
 async function getSearchTerms(itemText) {
+  const cached = _termsCache.get(normalizeText(itemText));
+  if (cached) return cached;
+
   const prompt = `An invoice line item needs to be matched against a customs tariff code list. Tariff descriptions use formal/technical trade terminology, which often differs from plain product names (e.g. a "garbage disposal" appears in tariff lists as a "food grinder"; a "massage ball" might appear as "massage apparatus" or just "balls").
 
 Invoice item: "${itemText}"
@@ -218,6 +257,21 @@ function keywordSearch(rawTerms, entries, k = MAX_CANDIDATES) {
   return topIndices.slice(0, ABSOLUTE_MAX_CANDIDATES).map((i) => entries[i]);
 }
 
+
+// Last resort when JSON.parse fails: pull the fields out with regexes.
+function salvageMatch(text) {
+  const code = /"matched_code"\s*:\s*(null|"([^"]*)")/.exec(text);
+  if (!code) return null;
+  const conf = /"confidence"\s*:\s*"(high|medium|low)"/i.exec(text);
+  const reason = /"reason"\s*:\s*"([\s\S]*?)"?\s*\}?\s*$/.exec(text);
+  return {
+    matched_code: code[1] === "null" ? null : code[2],
+    description: "",
+    confidence: conf ? conf[1].toLowerCase() : "low",
+    reason: (reason ? reason[1] : "").replace(/["{}\\]/g, "").trim().slice(0, 200),
+  };
+}
+
 // ---------- STAGE 3: CLAUDE CAREFULLY PICKS FROM CANDIDATES ----------
 async function finalMatch(itemText, candidates) {
   if (candidates.length === 0) {
@@ -238,8 +292,8 @@ Invoice item: "${itemText}"
 Candidate tariff codes:
 ${candidatesText}
 
-Respond ONLY with JSON, no markdown fences, no extra text:
-{"matched_code": "best code exactly as given, or null if none genuinely fit", "description": "its description", "confidence": "high|medium|low", "reason": "MAX 25 words. The fit, plus why the closest competitor lost if relevant. Do not list every rejected candidate."}
+Respond ONLY with JSON, no markdown fences, no extra text. Never use double quote characters inside the reason.
+{"matched_code": "best code exactly as given, or null if none genuinely fit", "confidence": "high|medium|low", "reason": "MAX 25 words. The fit, plus why the closest competitor lost if relevant. Do not list every rejected candidate."}
 `;
 
   const response = await getClient().messages.create({
@@ -259,6 +313,8 @@ Respond ONLY with JSON, no markdown fences, no extra text:
   try {
     return extractJson(text);
   } catch (e) {
+    const salvaged = salvageMatch(text);
+    if (salvaged) return salvaged;
     console.warn(`[tariff-match] could not parse final match: ${text.slice(0, 300)}`);
     return { matched_code: null, description: "", confidence: "low", reason: "parse error" };
   }
@@ -339,18 +395,27 @@ function matchItem(itemText) {
 
 /** Match many items with bounded concurrency. Results are returned in input order. */
 async function matchItems(itemTexts, { concurrency = DEFAULT_CONCURRENCY } = {}) {
-  const results = new Array(itemTexts.length);
+  const unique = new Map(); // normalized key -> first original text
+  for (const t of itemTexts) {
+    const k = normalizeText(t);
+    if (k && !unique.has(k)) unique.set(k, t);
+  }
+  const keys = [...unique.keys()];
+
+  await prefetchSearchTerms(keys.map((k) => unique.get(k))); // Fix 3
+
+  const resolved = new Map();
   let next = 0;
   async function worker() {
     while (true) {
       const i = next++;
-      if (i >= itemTexts.length) return;
-      results[i] = await matchItem(itemTexts[i]);
+      if (i >= keys.length) return;
+      resolved.set(keys[i], await matchItem(unique.get(keys[i])));
     }
   }
-  const workers = Array.from({ length: Math.max(1, Math.min(concurrency, itemTexts.length)) }, worker);
-  await Promise.all(workers);
-  return results;
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, keys.length)) }, worker));
+
+  return Promise.all(itemTexts.map((t) => resolved.get(normalizeText(t)) || matchItem(t)));
 }
 
 module.exports = { matchItem, matchItems };

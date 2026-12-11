@@ -719,8 +719,7 @@ function groupSheinOrders(pages) {
 // truncated can be halved page by page.
 // =====================================================================
 
-const ORDER_START_RE = /Order\s*#\s*\d{3}-\d{7}-\d{7}|Order\s+placed|Order\s+Summary/i;
-const GENERIC_GROUPS_PER_REQUEST = 1; // groups per LLM request
+const ORDER_START_RE = /Order\s*#\s*\d{3}-\d{7}-\d{7}|Order\s+placed|Order\s+Summary|Invoice\s+\d+\s+of\s+\d+|Invoice\s*#\s*\d+|Invoice\s+number\s*:/i; const GENERIC_GROUPS_PER_REQUEST = 1; // groups per LLM request
 const MIN_PAGES_PER_GROUP = 3;        // start a new group at an order boundary once this big
 const MAX_PAGES_PER_GROUP = 6;        // hard cap, even without a boundary
 
@@ -765,9 +764,24 @@ function groupGenericOrders(pages) {
   return groups;
 }
 
+function mergeBySplit(orders) {
+  const out = [];
+  const byId = new Map();
+  for (const o of orders) {
+    if (!o.__split) { out.push(o); continue; }
+    const prev = byId.get(o.__split);
+    if (!prev) { byId.set(o.__split, o); out.push(o); continue; }
+    prev.items = [...(prev.items || []), ...(o.items || [])];
+    ['vendor', 'order_number', 'order_date', 'currency', 'subtotal', 'tax', 'fx_fee', 'grand_total', 'adjustments']
+      .forEach((f) => { if (prev[f] == null && o[f] != null) prev[f] = o[f]; });
+  }
+  return out;
+}
+
 // An order cut across groups comes back as several partial orders with the same
 // order number; this puts them back together.
 function mergeSplitOrders(orders) {
+  orders = mergeBySplit(orders);
   const byNumber = new Map();
   const out = [];
   for (const order of orders) {
@@ -918,7 +932,11 @@ function reconcileAdjustments(order, subtotal) {
   const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
   const lines = order.adjustments
     .filter((a) => a && isNum(a.amount) && a.amount !== 0)
-    .map((a) => ({ amount: a.amount, kind: a.kind === 'discount' ? 'discount' : 'other' }));
+    .map((a) => ({
+      amount: a.amount,
+      // shipping-related credits are never "discounts"
+      kind: a.kind === 'discount' && !/ship|deliver|freight|handling/i.test(String(a.label || '')) ? 'discount' : 'other',
+    }));
   const flags = [];
   let used = lines;
 
@@ -944,7 +962,11 @@ function reconcileAdjustments(order, subtotal) {
   }
 
   const discountAll = lines.filter((l) => l.kind === 'discount').reduce((s, l) => s + Math.abs(l.amount), 0);
-  const shipping = used.filter((l) => l.kind === 'other').reduce((s, l) => s + l.amount, 0);
+  let shipping = used.filter((l) => l.kind === 'other').reduce((s, l) => s + l.amount, 0);
+  if (shipping < -0.005) { // a credit with no matching charge line: shipping can't be negative
+    shipping = 0;
+    flags.push('negative_shipping_clamped');
+  }
   return {
     discount: discountAll > 0 ? round2(discountAll) : null,
     shipping: round2(shipping),
@@ -1363,10 +1385,10 @@ function lineConf(words) {
 
 const BASE_PROMPT = `Extract invoice/order details from the supplied text. The document may contain multiple orders, and they may come from DIFFERENT vendors/stores (for example several order emails merged into one PDF). Return one object per order and put that order's own vendor/store name on it ("vendor"); never stop after the first vendor, and never attach one vendor's items or totals to another vendor's order. For Amazon orders (recognizable by an order number like 114-6623395-7389062, the "Amazon.com, Inc." footer, or an Amazon sender in the email header), vendor is always "Amazon". The name shown after "Sold by" or "Supplied by" is a third-party seller, never the vendor, so never use it as the vendor. A page with no order number or order summary holds more items of the previous order: put those items in that order's items array and never create a new order for it. Ignore handwritten annotations such as tracking numbers and handwritten totals. A lone small number next to a product image is that item's quantity.
 
-Items. Include every purchased item. When the price printed beside an item's quantity (e.g. "QTY: 6 $11.88") makes the item prices add up to the printed subtotal, it is the line total: set line_total to it and unit_price to null. Every number in the JSON must be a plain literal, never an arithmetic expression. Do not guess missing values: use null. If an item has no price printed next to it, leave unit_price and line_total null; never copy the order subtotal or total into an item. For each item return description, short_name, variant, quantity, unit_price, line_total, and source_text. description is the full product title as printed, at most 120 characters. short_name is the product type in 2-4 words (e.g. "Tie-Up Jumpsuit", "Wireless Earbuds", "Phone Case"): no brand, no gender or season words ("Women's", "Summer"), no marketing filler. variant is the size/color/model/capacity as printed (e.g. "Hot Pink / L", "128GB Black"), or null. source_text is the first 60 characters of the title as printed. unit_price is the price of one unit BEFORE any per-item discount or promo (unless the instructions below say otherwise): for "Item Price $4.99" with "Promo -$2.00" use unit_price 4.99, not the reduced 2.99. item_discount is the discount or promo applied to that item line, as a positive number (2.00 in that example), or null when the item has none. Some store pages (e.g. Crate & Barrel, Macy's) show a marked-down price with the original price beside it, such as "Sale $379.95" or "Clearance $34.97" followed by "reg. $499.95", "was $499.95" or "orig. $499.95". In that case set unit_price to the ORIGINAL price (499.95) and item_discount to the difference (120.00 per unit, multiplied by quantity if quantity is more than 1). Never use the sale price as unit_price when an original price is printed. Only do this when both prices are printed for the same item; otherwise use the single printed price. line_total only when explicitly printed as a line total, and it must be BEFORE tax. unit_price must also be BEFORE tax. Some invoices print tax on each item row (for example columns Unit Price / Qty / Subtotal / Tax / Total): in that case item_tax is that row's tax as a positive number and item_total_with_tax is the row's final amount that includes tax. Invoices that only show a price next to the item have no per-row tax: use the price as unit_price or line_total as described above and leave item_tax and item_total_with_tax null. Never put a tax-inclusive amount in unit_price or line_total. A page can begin in the middle of an item block: if it starts with totals lines such as "Item total", "Sales tax" or "Standard shipping" and has no product title, those lines belong to the last item on the previous page. Never create an item or an order from them. Where a row shows "Sales tax" and "Item total", set that item's item_tax and item_total_with_tax from them.
+Items. Include every purchased item. When the price printed beside an item's quantity (e.g. "QTY: 6 $11.88") makes the item prices add up to the printed subtotal, it is the line total: set line_total to it and unit_price to null. Every number in the JSON must be a plain literal, never an arithmetic expression. Do not guess missing values: use null. If an item has no price printed next to it, leave unit_price and line_total null; never copy the order subtotal or total into an item. For each item return description, short_name, variant, quantity, unit_price, line_total, and source_text. description is the full product title as printed, at most 120 characters. short_name is the product type in 2-4 words (e.g. "Tie-Up Jumpsuit", "Wireless Earbuds", "Phone Case"): no brand, no gender or season words ("Women's", "Summer"), no marketing filler. variant is the size/color/model/capacity as printed (e.g. "Hot Pink / L", "128GB Black"), or null. source_text is the first 60 characters of the title as printed. unit_price is the price of one unit BEFORE any per-item discount or promo (unless the instructions below say otherwise): for "Item Price $4.99" with "Promo -$2.00" use unit_price 4.99, not the reduced 2.99. item_discount is the discount or promo applied to that item line, as a positive number (2.00 in that example), or null when the item has none. Some store pages (e.g. Crate & Barrel, Macy's) show a marked-down price with the original price beside it, such as "Sale $379.95" or "Clearance $34.97" followed by "reg. $499.95", "was $499.95" or "orig. $499.95". In that case set unit_price to the ORIGINAL price (499.95) and item_discount to the difference (120.00 per unit, multiplied by quantity if quantity is more than 1). Never use the sale price as unit_price when an original price is printed. Only do this when both prices are printed for the same item; otherwise use the single printed price. line_total only when explicitly printed as a line total, and it must be BEFORE tax. unit_price must also be BEFORE tax. Some invoices print tax on each item row (for example columns Unit Price / Qty / Subtotal / Tax / Total): in that case item_tax is that row's tax as a positive number and item_total_with_tax is the row's final amount that includes tax. Invoices that only show a price next to the item have no per-row tax: use the price as unit_price or line_total as described above and leave item_tax and item_total_with_tax null. Never put a tax-inclusive amount in unit_price or line_total. A page can begin in the middle of an item block: if it starts with totals lines such as "Item total", "Sales tax" or "Standard shipping" and has no product title, those lines belong to the last item on the previous page. Never create an item or an order from them. Where a row shows "Sales tax" and "Item total", set that item's item_tax and item_total_with_tax from them. Tally or summary tables with columns like "Units" and "$Invoice" or "Amount" show the amount for the whole line: set line_total to it and unit_price to null. A running footer such as "<number> Page N" repeated on every page is the same document, not a new order; if a title line says "Invoice #X", order_number is X. A final "Grand Totals" row gives the grand_total (not a subtotal).
 
 
-Order totals. Also return order_number, order_date, currency, subtotal, fx_fee, tax (if tax is only printed per item, return their sum), and grand_total. Leave subtotal null when it is not printed; do not calculate it.
+Order totals. Also return order_number, order_date, currency, subtotal, fx_fee, tax (if tax is only printed per item, return their sum), and grand_total. Leave subtotal null when it is not printed; do not calculate it. Some invoices (for example Target) print one block per item, each with its own "Item subtotal", "Standard shipping", "Sales tax" and "Item total", and a single "Invoice total" at the end. For these: set subtotal to null (one block's Item subtotal is never the order subtotal); in adjustments list the "Standard shipping" line AND the free-ship credit line of EVERY block (4 blocks means 8 lines); set tax to the sum of every block's Sales tax; set grand_total to the "Invoice total"; and return every item with its own unit_price and quantity.
 
 Adjustments, for any invoice layout. List in "adjustments" every line that changes the amount payable, other than the item subtotal, tax, the exchange rate guarantee fee and the grand total. Include such lines wherever they are printed: in the totals section, or inside an item block (e.g. "Purchase $35 or more get free ship -$0.60" printed above an item subtotal). Each entry is {"label": string, "amount": number, "kind": "discount"|"other"}. amount is signed exactly as it affects what the customer pays: charges are positive (shipping, handling, delivery, service, insurance and other fees), credits are negative (discounts, coupons, promotions, free-shipping or fee-waiver credits, reward credits). A line whose wording says a charge is waived, free or offset is a negative credit even when printed without a minus sign. kind is "discount" for promotions, coupons, codes, savings, "% off" and reward credits, and "other" for everything else, including shipping and free-shipping credits. Never skip a line because its label is unfamiliar. Do not do arithmetic: list the lines as printed and the code will total them. Also return fx_fee, the exchange rate guarantee fee as a positive number, or null.
 
@@ -1504,13 +1526,19 @@ async function extractBatchAdaptive(groups, llmOptions) {
       const g = groups[0];
       if (groups.length === 1 && g.pageTexts && g.pageTexts.length > 1) {
         const mid = Math.ceil(g.pageTexts.length / 2);
+        const splitId = g.splitId || `s${Math.random().toString(36).slice(2)}`;
         const halves = [[0, mid], [mid, g.pageTexts.length]].map(([s, e]) => ({
+          splitId,
           pageNumbers: g.pageNumbers.slice(s, e),
           pageTexts: g.pageTexts.slice(s, e),
           text: g.pageTexts.slice(s, e).join('\n\n'),
         }));
         const [a, b] = await Promise.all(halves.map((h) => extractBatchAdaptive([h], llmOptions)));
-        return { orders: [...a.orders, ...b.orders], warnings: [...a.warnings, ...b.warnings] };
+
+        return {
+          orders: [...a.orders, ...b.orders].map((o) => ({ ...o, __split: splitId })),
+          warnings: [...a.warnings, ...b.warnings],
+        };
       }
       throw new Error('Anthropic response was truncated (max_tokens) even for a single batch.');
     }
@@ -1657,7 +1685,24 @@ async function processPdf(pdfPath, outputRoot, options = {}) {
     const itemRows = [];
 
     const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
+    // Tally tables ("Units" / "$Invoice") print the amount for the whole line, but the model may
+    // return it as unit_price. If the plain sum of the amounts matches the order total and the
+    // quantity-multiplied sum does not, the amounts are line totals.
+    data.orders.forEach((order) => {
+      const target = isNum(order.subtotal) ? order.subtotal : order.grand_total;
+      const its = Array.isArray(order.items) ? order.items : [];
+      if (!isNum(target) || !its.length) return;
+      if (!its.every((i) => isNum(i.unit_price) && !isNum(i.line_total))) return;
 
+      const qtyOf = (i) => (isNum(i.quantity) ? i.quantity : 1);
+      if (its.filter((i) => qtyOf(i) > 1).length < 3) return; // need several multi-quantity rows as evidence
+
+      const sumQty = its.reduce((s, i) => s + i.unit_price * qtyOf(i), 0);
+      const sumPlain = its.reduce((s, i) => s + i.unit_price, 0);
+      if (Math.abs(sumPlain - target) <= 0.05 && Math.abs(sumQty - target) > 0.05) {
+        order.items = its.map((i) => ({ ...i, line_total: i.unit_price, unit_price: null }));
+      }
+    });
     data.orders.forEach((order, index) => {
       const items = fillMissingItemAmounts(
         (Array.isArray(order.items) ? order.items : []).map(normalizeItemTax),
